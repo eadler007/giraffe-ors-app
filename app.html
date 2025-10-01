@@ -1,0 +1,178 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>10‑min Bike Catchments (ORS → Giraffe)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    label { display:block; margin: 8px 0 4px; font-weight:600; }
+    input, select, button, textarea { width:100%; padding: 8px; border:1px solid #ccc; border-radius:8px; }
+    button { cursor:pointer; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; }
+    .row > div { flex:1 1 260px; }
+    .progress { height: 8px; background:#eee; border-radius: 6px; overflow:hidden; margin-top:8px; }
+    .bar { height:100%; width:0%; background:#5a67d8; transition: width .3s; }
+    .small { font-size:12px; color:#666; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <h2>10‑min Bike Catchments (ORS → Giraffe)</h2>
+
+  <div class="card">
+    <p><b>1) Load locations</b></p>
+    <div class="row">
+      <div>
+        <label>Paste CSV (Name,Lat,Lon)</label>
+        <textarea id="csv" rows="8" class="mono" placeholder="Site A,38.5816,-121.4944
+Site B,37.7749,-122.4194"></textarea>
+      </div>
+      <div>
+        <label>…or Upload CSV</label>
+        <input type="file" id="file" accept=".csv" />
+        <div class="small">CSV columns expected: Name, Latitude/Lat, Longitude/Lon</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <p><b>2) ORS settings</b></p>
+    <div class="row">
+      <div>
+        <label>Profile</label>
+        <select id="profile">
+          <option value="cycling-regular" selected>cycling-regular</option>
+          <option value="cycling-electric">cycling-electric</option>
+          <option value="foot-walking">foot-walking</option>
+          <option value="driving-car">driving-car</option>
+        </select>
+      </div>
+      <div>
+        <label>Range (seconds)</label>
+        <input id="range" type="number" value="600" />
+      </div>
+      <div>
+        <label>Proxy URL</label>
+        <input id="proxy" type="text" value="http://localhost:8787/isochrones" />
+        <div class="small">Change to your deployed URL later.</div>
+      </div>
+    </div>
+    <button id="run">Generate Isochrones</button>
+    <div class="progress"><div class="bar" id="bar"></div></div>
+    <div id="status" class="small"></div>
+  </div>
+
+  <div class="card">
+    <p><b>3) Send to Giraffe or Download</b></p>
+    <div class="row">
+      <button id="send">Add Layer to Giraffe</button>
+      <button id="download">Download GeoJSON</button>
+    </div>
+  </div>
+
+  <script>
+    function parseCSV(text) {
+      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      return lines.map(l => {
+        const parts = l.split(",").map(x => x.trim());
+        return { name: parts[0] || "", lat: parts[1], lon: parts[2] };
+      });
+    }
+
+    function detectLatLonHeaders(head) {
+      const h = head.map(s => s.toLowerCase());
+      const nameIdx = h.findIndex(x => /name/.test(x));
+      const latIdx  = h.findIndex(x => /lat|latitude/.test(x));
+      const lonIdx  = h.findIndex(x => /lon|lng|longitude/.test(x));
+      return { nameIdx, latIdx, lonIdx };
+    }
+
+    function parseCSVFile(text) {
+      const rows = text.split(/\r?\n/).filter(Boolean).map(r => r.split(","));
+      if (rows.length < 2) return [];
+      const { nameIdx, latIdx, lonIdx } = detectLatLonHeaders(rows[0]);
+      return rows.slice(1).map(r => ({
+        name: nameIdx >= 0 ? r[nameIdx] : "",
+        lat:  r[latIdx],
+        lon:  r[lonIdx]
+      }));
+    }
+
+    let features = { type: "FeatureCollection", features: [] };
+
+    document.getElementById("file").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const text = await f.text();
+      const data = parseCSVFile(text);
+      document.getElementById("csv").value = data.map(d => `${d.name},${d.lat},${d.lon}`).join("\n");
+    });
+
+    document.getElementById("run").addEventListener("click", async () => {
+      const csv = document.getElementById("csv").value.trim();
+      if (!csv) { alert("Paste or upload a CSV first."); return; }
+      const locations = parseCSV(csv).map(r => ({ name: r.name, lat: Number(r.lat), lon: Number(r.lon) }))
+        .filter(r => Number.isFinite(r.lat) && Number.isFinite(r.lon));
+
+      if (locations.length === 0) { alert("No valid rows found."); return; }
+
+      const profile = document.getElementById("profile").value;
+      const range = Number(document.getElementById("range").value || 600);
+      const proxy = document.getElementById("proxy").value;
+
+      const chunkSize = 100;
+      const totalChunks = Math.ceil(locations.length / chunkSize);
+      let done = 0;
+      const bar = document.getElementById("bar");
+      const status = document.getElementById("status");
+      status.textContent = `Sending ${locations.length} locations in ${totalChunks} chunk(s)…`;
+
+      features = { type: "FeatureCollection", features: [] };
+
+      for (let i = 0; i < locations.length; i += chunkSize) {
+        const slice = locations.slice(i, i + chunkSize);
+        const resp = await fetch(proxy, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ locations: slice, profile, range })
+        });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          alert(`Proxy error: ${txt}`);
+          return;
+        }
+        const geo = await resp.json();
+        features.features.push(...geo.features);
+        done++;
+        const pct = Math.min(100, Math.round((done / totalChunks) * 100));
+        bar.style.width = pct + "%";
+      }
+
+      status.textContent = `Done. ${features.features.length} polygons created.`;
+      alert("Isochrones generated! You can now send to Giraffe or download.");
+    });
+
+    document.getElementById("send").addEventListener("click", () => {
+      const payload = {
+        type: "ADD_LAYER",
+        layerName: "10-min Bike Catchments",
+        geojson: features
+      };
+      window.parent.postMessage(payload, "*");
+      alert("Requested Giraffe to add/update the '10-min Bike Catchments' layer.");
+    });
+
+    document.getElementById("download").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(features)], { type: "application/geo+json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "bike_10min_isochrones.geojson";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
